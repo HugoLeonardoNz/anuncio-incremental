@@ -63,25 +63,65 @@ def test_amostra_necessaria_entrega_o_poder_prometido():
     assert 0.75 <= pegou <= 0.85
 
 
-def test_uplift_acha_quem_muda_e_nao_quem_ja_ia_comprar():
-    x, t, _, _, _ = mundo(300_000, 9)
-    r = np.random.default_rng(10)
-    y = (r.random(len(t)) < 0.02 + 0.10 / (1 + np.exp(1.5 - 1.8 * x[:, 0])) + 0.03 * (x[:, 1] > 0) * t).astype(int)
-    efeito, chance = U.prever(x, t, y, P)
+def torto(n: int, semente: int, ganho: float = 0.03):
+    """Sorteio com defeito: quem navega mais caiu um pouco mais no grupo tratado. O anúncio muda só quem tem x1 alto."""
+    r = np.random.default_rng(semente)
+    x = r.normal(size=(n, 4))
+    t = (r.random(n) < 1 / (1 + np.exp(-1.73 - 0.35 * x[:, 0]))).astype(int)
+    base = 0.02 + 0.10 / (1 + np.exp(1.5 - 1.8 * x[:, 0]))
+    y = (r.random(n) < base + ganho * (x[:, 1] > 0) * t).astype(int)
+    return x, t, y
+
+
+@pytest.fixture(scope="module")
+def previsto():
+    x, t, y = torto(400_000, 9)
+    return x, t, y, U.estimar(x, t, {"y": y}, ("y",))
+
+
+def test_sorteio_torto_engana_a_conta_simples_e_o_ajuste_corrige(previsto):
+    _, t, y, p = previsto
+    simples, ajustado = E.diferenca(y[t == 1], y[t == 0]), U.media(p.nota["y"])
+    assert simples.valor - 0.015 > 4 * simples.erro
+    assert abs(ajustado.valor - 0.015) < 3 * ajustado.erro
+
+
+def test_sem_efeito_o_ajuste_da_zero_mesmo_com_sorteio_torto():
+    x, t, y = torto(300_000, 21, 0.0)
+    assert E.diferenca(y[t == 1], y[t == 0]).p < 1e-6
+    assert U.media(U.estimar(x, t, {"y": y}).nota["y"]).p > 0.01
+
+
+def test_efeito_em_quem_viu_bate_com_o_valor_conhecido():
+    x, t, viu, y, ganho = mundo(400_000, 31)
+    p = U.estimar(x, t, {"y": y, "viu": viu})
+    r = U.razao(p.nota["y"], p.nota["viu"])
+    assert abs(r.valor - ganho[viu == 1].mean()) < 3 * r.erro
+
+
+def test_acha_quem_muda_e_nao_quem_ja_ia_comprar(previsto):
+    x, _, _, p = previsto
     muda = x[:, 1] > 0
-    topo = lambda o: muda[np.argsort(-o)[: len(o) // 4]].mean()  # noqa: E731
-    assert topo(efeito) > 0.85 and topo(chance) < 0.75
-    a, lo, _ = U.vantagem(efeito, t, y, P)
-    assert lo > 0 and a > U.vantagem(chance, t, y, P)[0]
+
+    def topo(o):
+        return muda[np.argsort(-o)[: len(o) // 4]].mean()
+
+    assert topo(p.efeito["y"]) > 0.85 and topo(p.chance["y"]) < 0.75
+    assert U.curva_ganho(p.efeito["y"], p.nota["y"])["area"][1] > 0
+    assert U.curva_ganho(p.efeito["y"], p.nota["y"], p.chance["y"])["area"][1] > 0
 
 
-def test_lista_ao_acaso_nao_ganha_do_acaso():
-    _, t, _, y, _ = mundo(300_000, 11)
-    _, lo, hi = U.vantagem(np.random.default_rng(2).random(len(y)), t, y, P)
-    assert lo < 0 < hi
+def test_lista_ao_acaso_nao_ganha_do_acaso_e_a_curva_fecha_no_total(previsto):
+    nota = previsto[3].nota["y"]
+    c = U.curva_ganho(np.random.default_rng(2).random(len(nota)), nota)
+    assert c["area"][1] < 0 < c["area"][2]
+    assert c["ganho"][0] == 0 and c["ganho"][-1] == pytest.approx(nota.mean())
 
 
-def test_curva_termina_no_efeito_total():
-    _, t, _, y, _ = mundo(300_000, 12)
-    fim = U.curva_ganho(np.arange(len(y)), t, y, P, np.array([0.0, 1.0]))
-    assert fim[0] == 0 and fim[1] == pytest.approx(E.diferenca(y[t == 1], y[t == 0]).valor, abs=0.002)
+def test_arquivo_em_ordem_nao_engana_quando_o_treino_e_so_uma_parte():
+    """Já aconteceu: treinar com as primeiras linhas de um arquivo ordenado enviesou o ajuste."""
+    x, t, y = torto(400_000, 41)
+    i = np.argsort(x[:, 0])
+    p = U.estimar(x[i], t[i], {"y": y[i]}, teto=40_000)
+    e = U.media(p.nota["y"])
+    assert abs(e.valor - 0.015) < 3 * e.erro
